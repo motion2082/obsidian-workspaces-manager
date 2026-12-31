@@ -11,6 +11,11 @@ import { WorkspacesPlusPluginModeModal } from "./modeModal";
 import { around } from "monkey-around";
 import Utils from "./utils";
 
+// how long to keep suppressing auto save after a load reports that it finished
+const LOAD_SETTLE_DELAY = 500;
+// upper bound on the suppression window if a load never reports back at all
+const LOAD_GUARD_BACKSTOP = 30000;
+
 export default class WorkspacesPlus extends Plugin {
   settings: WorkspacesPlusSettings;
   workspacePlugin: WorkspacePluginInstance;
@@ -23,6 +28,8 @@ export default class WorkspacesPlus extends Plugin {
   nativeWorkspaceRibbonItem: HTMLElement;
   isNativePluginEnabled: boolean;
   utils: Utils;
+  registeredWorkspaceCommands: Set<string> = new Set();
+  workspaceLoadingTimeout: number;
 
   async onload() {
     this.debug = false;
@@ -213,7 +220,7 @@ export default class WorkspacesPlus extends Plugin {
     this.applySettings(combinedSettings);
     this.statusBarMode?.detach();
     this.statusBarMode = null;
-    (this.app as any).commands.removeCommand(`${this.manifest.id}:"open-workspaces-manager-modes"`);
+    (this.app as any).commands.removeCommand(`${this.manifest.id}:open-workspaces-manager-modes`);
   }
 
   addStatusBarIndicator(modalType: string = "workspace") {
@@ -323,6 +330,7 @@ export default class WorkspacesPlus extends Plugin {
   onWorkspaceRename = (name: string, oldName: string) => {
     this.setWorkspaceName();
     // remove the old command
+    this.registeredWorkspaceCommands.delete(oldName);
     (this.app as any).commands.removeCommand(`${this.manifest.id}:${oldName}`);
     const hotkeys = (this.app as any).hotkeyManager.getHotkeys(`${this.manifest.id}:${oldName}`);
     // register the new command
@@ -352,6 +360,7 @@ export default class WorkspacesPlus extends Plugin {
   onWorkspaceDelete = (workspaceName: string) => {
     this.setWorkspaceName();
     const id = this.manifest.id + ":" + workspaceName;
+    this.registeredWorkspaceCommands.delete(workspaceName);
     (this.app as any).commands.removeCommand(id);
     const hotkeys = (this.app as any).hotkeyManager.getHotkeys(id);
     if (hotkeys) {
@@ -445,6 +454,12 @@ export default class WorkspacesPlus extends Plugin {
   }, 500);
 
   applySettings(settings: any) {
+    // applySettings replaces app.vault.config wholesale and persists it, so an empty or
+    // missing settings object would wipe the vault's core configuration
+    if (!settings || Object.keys(settings).length === 0) {
+      console.warn("Workspaces Manager: refusing to apply an empty settings object to the vault config");
+      return;
+    }
     (<any>this.app).disableCssTransition();
     // this emulates what Obsidian does when loading the core settings
     this.app.vault.config = settings;
@@ -463,6 +478,10 @@ export default class WorkspacesPlus extends Plugin {
   registerWorkspaceHotkeys() {
     const workspaceNames = Object.keys(this.workspacePlugin.workspaces);
     for (const workspaceName of workspaceNames) {
+      // addCommand queues a new unregister callback on every call, and this runs on every
+      // workspace save and rename, so only register a given workspace once per session
+      if (this.registeredWorkspaceCommands.has(workspaceName)) continue;
+      this.registeredWorkspaceCommands.add(workspaceName);
       this.addCommand({
         id: workspaceName,
         name: `Load: ${workspaceName}`,
@@ -473,11 +492,22 @@ export default class WorkspacesPlus extends Plugin {
     }
   }
 
-  setLoadingStatus(): void {
+  // Suppresses auto save while a workspace is being loaded. Returns a callback that the
+  // loader invokes once the layout has actually settled, so heavy workspaces are no longer
+  // cut off by a fixed timer. The timeout is only a backstop against a load that never
+  // completes, and a short settle delay swallows the trailing layout-change events.
+  setLoadingStatus(): () => void {
     this.workspaceLoading = true;
-    setTimeout(() => {
+    window.clearTimeout(this.workspaceLoadingTimeout);
+    this.workspaceLoadingTimeout = window.setTimeout(() => {
       this.workspaceLoading = false;
-    }, 2000);
+    }, LOAD_GUARD_BACKSTOP);
+    return () => {
+      window.clearTimeout(this.workspaceLoadingTimeout);
+      this.workspaceLoadingTimeout = window.setTimeout(() => {
+        this.workspaceLoading = false;
+      }, LOAD_SETTLE_DELAY);
+    };
   }
 
   updateGlobalSettings(): void {
@@ -519,35 +549,39 @@ export default class WorkspacesPlus extends Plugin {
           };
         },
         loadWorkspace(old) {
-          return function loadWorkspace(workspaceName, ...etc) {
+          return async function loadWorkspace(workspaceName, ...etc) {
             if (!workspaceName || !plugin.isNativePluginEnabled) return;
-            plugin.setLoadingStatus();
-            let result;
-            if (plugin.settings.workspaceSettings && plugin.utils.isMode(workspaceName)) {
-              // if the workspace being loaded is a mode, invoke the mode loader
-              const modeName = workspaceName;
-              workspaceName = plugin.utils.activeWorkspace;
-              result = plugin.utils.loadMode(workspaceName, modeName);
-            } else {
+            const loadComplete = plugin.setLoadingStatus();
+            try {
+              if (plugin.settings.workspaceSettings && plugin.utils.isMode(workspaceName)) {
+                // if the workspace being loaded is a mode, invoke the mode loader
+                const modeName = workspaceName;
+                workspaceName = plugin.utils.activeWorkspace;
+                plugin.utils.loadMode(workspaceName, modeName);
+                this.app.workspace.trigger("workspace-load", workspaceName);
+                return;
+              }
+
               // result = old.call(this, workspaceName, ...etc);
               const workspace = this.workspaces[workspaceName];
-              if (workspace) {
-                // TODO: Ensure this stays in sync with the native Obsidian function
-                this.activeWorkspace = workspaceName;
-                try {
-                  plugin.utils.applyFileOverrides(workspaceName, workspace).then(() => {
-                    this.app.workspace.changeLayout(workspace);
-                    this.saveData();
-                  });
-                } catch {
-                  console.log("failed to apply overrides");
-                  this.app.workspace.changeLayout(workspace);
-                  this.saveData();
-                }
+              if (!workspace) return;
+              // TODO: Ensure this stays in sync with the native Obsidian function
+              this.activeWorkspace = workspaceName;
+              try {
+                await plugin.utils.applyFileOverrides(workspaceName, workspace);
+              } catch (e) {
+                // a bad override shouldn't stop the workspace from loading
+                console.error("Workspaces Manager: failed to apply file overrides", e);
               }
+              // NOTE: this has to fire before changeLayout. onWorkspaceLoad writes the saved
+              // file explorer fold state to local storage, and the explorer only reads it
+              // while changeLayout is rebuilding it.
+              this.app.workspace.trigger("workspace-load", workspaceName);
+              await this.app.workspace.changeLayout(workspace);
+              this.saveData();
+            } finally {
+              loadComplete();
             }
-            this.app.workspace.trigger("workspace-load", workspaceName);
-            return result;
           };
         },
       })
